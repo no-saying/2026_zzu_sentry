@@ -16,15 +16,16 @@
 
 static Vision_Recv_s recv_data;
 static Vision_Send_s send_data;
+static Vision_Refree_Send_s send_data_refree;
 static Nav_Recv_s recv_data_nav;
 static DaemonInstance *vision_daemon_instance[2];
 
-void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Bullet_Speed_e bullet_speed)
-{
-    send_data.enemy_color = enemy_color;
-    send_data.work_mode = work_mode;
-    send_data.bullet_speed = bullet_speed;
-}
+// void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Bullet_Speed_e bullet_speed)
+// {
+//     send_data.enemy_color = enemy_color;
+//     send_data.work_mode = work_mode;
+//     send_data.bullet_speed = bullet_speed;
+// }
 
 void VisionSetAltitude(float yaw, float pitch, float roll)
 {
@@ -33,6 +34,15 @@ void VisionSetAltitude(float yaw, float pitch, float roll)
     send_data.roll = pitch;
 }
 
+void VisionRefree_SetAltitude(float battery, float life, float color, float bullet, float game_mode)
+{
+
+    send_data_refree.battery = battery;
+    send_data_refree.life = life;
+    send_data_refree.color = color;
+    send_data_refree.bullet = bullet;
+    send_data_refree.game_mode = game_mode;
+}
 /**
  * @brief 离线回调函数,将在daemon.c中被daemon task调用
  * @attention 由于HAL库的设计问题,串口开启DMA接收之后同时发送有概率出现__HAL_LOCK()导致的死锁,使得无法
@@ -132,12 +142,40 @@ void VisionSend()
     flag_register = 30 << 8 | 0b00000001;
     // 将数据转化为seasky协议的数据包
     get_protocol_send_data(0x02, flag_register, &send_data.yaw, 3, send_buff, &tx_len);
-    USARTSend(vision_usart_instance[0], send_buff, tx_len, USART_TRANSFER_IT); // 和视觉通信使用IT,防止和接收使用的DMA冲突
+    USARTSend(vision_usart_instance[0], send_buff, tx_len, USART_TRANSFER_DMA); // 和视觉通信使用IT,防止和接收使用的DMA冲突
     // 此处为HAL设计的缺陷,DMASTOP会停止发送和接收,导致再也无法进入接收中断.
     // 也可在发送完成中断中重新启动DMA接收,但较为复杂.因此,此处使用IT发送.
     // 若使用了daemon,则也可以使用DMA发送.
 }
 
+void Vision_Refree_Send()
+{
+    // buff和txlen必须为static,才能保证在函数退出后不被释放,使得DMA正确完成发送
+    // 析构后的陷阱需要特别注意!
+    static uint16_t flag_register;
+    static uint8_t send_buff[VISION_SEND_SIZE];
+    static uint16_t tx_len;
+    // TODO: code to set flag_register
+    flag_register = 30 << 8 | 0b00000001;
+    // 将数据转化为seasky协议的数据包
+    get_protocol_send_data(0x20, flag_register, &send_data_refree.battery, 5, send_buff, &tx_len);
+    USARTSend(vision_usart_instance[0], send_buff, tx_len, USART_TRANSFER_DMA); // 和视觉通信使用IT,防止和接收使用的DMA冲突
+    // 此处为HAL设计的缺陷,DMASTOP会停止发送和接收,导致再也无法进入接收中断.
+    // 也可在发送完成中断中重新启动DMA接收,但较为复杂.因此,此处使用IT发送.
+    // 若使用了daemon,则也可以使用DMA发送.
+}
+
+void Vision_Send_All() {
+    static uint8_t i = 0;
+    if (i == 0) {
+        Vision_Refree_Send();
+        i++;
+    } else {
+        VisionSend();
+        i++;
+        if (i > 4) i = 0;
+    }
+}
 #endif // VISION_USE_UART
 
 #ifdef VISION_USE_VCP

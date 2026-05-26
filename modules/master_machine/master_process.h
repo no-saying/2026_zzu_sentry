@@ -4,7 +4,7 @@
 #include "bsp_usart.h"
 #include "seasky_protocol.h"
 
-#define VISION_RECV_SIZE 18u // 当前为固定值,36字节
+#define VISION_RECV_SIZE 36u // 原来是18.可以正常接收yaw和pitch,现在改成36测试接收第三个数据shoot。
 #define Nav_RECV_SIZE 22u
 #define VISION_SEND_SIZE 36u
 
@@ -41,9 +41,15 @@ typedef struct
 	Fire_Mode_e fire_mode;
 	Target_State_e target_state;
 	Target_Type_e target_type;
-
+	// 自瞄相关变量
 	float yaw;
 	float pitch;
+	uint8_t shoot;
+	// 导航相关变量
+	float vx;
+	float vy;
+	float wz;
+	float spin;
 } Vision_Recv_s;
 
 typedef struct
@@ -52,9 +58,15 @@ typedef struct
 	Target_State_e target_state;
 	Target_Type_e target_type;
 
+	// 自瞄相关变量
+	float yaw;
+	float pitch;
+	uint8_t shoot;
+	// 导航相关变量
 	float vx;
 	float vy;
 	float wz;
+	float spin;
 } Nav_Recv_s;
 
 typedef enum
@@ -83,14 +95,31 @@ typedef enum
 
 typedef struct
 {
-	Enemy_Color_e enemy_color;
-	Work_Mode_e work_mode;
-	Bullet_Speed_e bullet_speed;
+	// Enemy_Color_e enemy_color;
+	// Work_Mode_e work_mode;
+	// Bullet_Speed_e bullet_speed;
 
 	float yaw;
 	float pitch;
 	float roll;
+
+
 } Vision_Send_s;
+
+
+typedef struct
+{
+	// Enemy_Color_e enemy_color;
+	// Work_Mode_e work_mode;
+	// Bullet_Speed_e bullet_speed;
+
+
+	float battery;
+	float life;
+	float color;
+	float bullet;
+	float game_mode;
+} Vision_Refree_Send_s;
 #pragma pack()
 
 /**
@@ -113,14 +142,25 @@ void VisionSend();
  * @param work_mode
  * @param bullet_speed
  */
-void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Bullet_Speed_e bullet_speed);
+// void VisionSetFlag(Enemy_Color_e enemy_color, Work_Mode_e work_mode, Bullet_Speed_e bullet_speed);
 
 /**
  * @brief 设置发送数据的姿态部分
  *
  * @param yaw
  * @param pitch
+ * @param roll
+ * @param battery
+ * @param life
+ * @param color
+ * @param bullet
+ * @param game_mode
+
  */
 void VisionSetAltitude(float yaw, float pitch, float roll);
+void VisionRefree_SetAltitude(float battery, float life, float color, float bullet, float game_mode);
+void Vision_Refree_Send();
+void Vision_Send_All(void);
+
 
 #endif // !MASTER_PROCESS_H

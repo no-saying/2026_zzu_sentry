@@ -129,7 +129,7 @@ void ShootTask()
     SubGetMessage(chassis_feed_sub, (void *)&chassis_fetch_data);
     ServoSetAngle(servo, 6 * (shoot_cmd_recv.lid_mode));
     // 对shoot mode等于SHOOT_STOP的情况特殊处理,直接停止所有电机(紧急停止)
-    if (shoot_cmd_recv.shoot_mode == SHOOT_OFF)
+    if (shoot_cmd_recv.shoot_mode == SHOOT_OFF||(DaemonIsOnline(friction_l->daemon)==0)&&(DaemonIsOnline(friction_r->daemon)==0))
     {
         DJIMotorStop(friction_l);
         DJIMotorStop(friction_r);
@@ -187,6 +187,7 @@ void ShootTask()
         // 也有可能需要从switch-case中独立出来
         case LOAD_REVERSE:
             DJIMotorOuterLoop(loader, SPEED_LOOP);
+            
             // ...
             break;
         default:
@@ -217,8 +218,8 @@ void ShootTask()
             DJIMotorSetRef(friction_r, 60000);
             break;
         default: // 当前为了调试设定的默认值4000,因为还没有加入裁判系统无法读取弹速.
-            DJIMotorSetRef(friction_l, 36000);
-            DJIMotorSetRef(friction_r, 36000);
+            DJIMotorSetRef(friction_l, 40000);
+            DJIMotorSetRef(friction_r, 40000);
             break;
         }
     }

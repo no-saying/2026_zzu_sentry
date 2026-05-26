@@ -119,6 +119,9 @@ static void change_spd_ford()
         speed_forward = pitch_motor->motor_controller.angle_PID.Err < -0.5 ? (5 * cos(gimba_IMU_data->Roll*PI/360) - 10) : 0;
 }
 /* 机器人云台控制核心任务,后续考虑只保留IMU控制,不再需要电机的反馈 */
+
+float last_total_angle;
+
 void GimbalTask()
 {
     // 获取云台控制数据
@@ -128,6 +131,19 @@ void GimbalTask()
     change_spd_ford();
     // @todo:现在已不再需要电机反馈,实际上可以始终使用IMU的姿态数据来作为云台的反馈,yaw电机的offset只是用来跟随底盘
     // 根据控制模式进行电机反馈切换和过渡,视觉模式在robot_cmd模块就已经设置好,gimbal只看yaw_ref和pitch_ref
+
+     if(DaemonIsOnline(pitch_motor->daemon)==0)
+    {
+        DJIMotorStop(yaw_motor);
+    }
+    else
+    {
+        DJIMotorEnable(yaw_motor);
+    }
+    
+    last_total_angle = pitch_motor->measure.total_angle;
+
+
     switch (gimbal_cmd_recv.gimbal_mode)
     {
     // 停止
@@ -139,10 +155,13 @@ void GimbalTask()
     case GIMBAL_GYRO_MODE: // 后续只保留此模式
         DJIMotorEnable(yaw_motor);
         DJIMotorEnable(pitch_motor);
+        
         DJIMotorChangeFeed(yaw_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(yaw_motor, SPEED_LOOP, OTHER_FEED);
+
         DJIMotorChangeFeed(pitch_motor, ANGLE_LOOP, OTHER_FEED);
         DJIMotorChangeFeed(pitch_motor, SPEED_LOOP, OTHER_FEED);
+
         DJIMotorSetRef(yaw_motor, gimbal_cmd_recv.yaw); // yaw和pitch会在robot_cmd中处理好多圈和单圈
         DJIMotorSetRef(pitch_motor, gimbal_cmd_recv.pitch);
         break;

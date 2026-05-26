@@ -39,6 +39,7 @@ void RobotInit()
 #if defined(ONE_BOARD) || defined(CHASSIS_BOARD)
     ChassisInit();
     chassis_power_control_init(); // 初始化功率控制
+    
     //balance_init();
 #endif
 

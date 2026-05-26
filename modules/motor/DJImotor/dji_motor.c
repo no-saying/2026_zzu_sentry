@@ -266,6 +266,7 @@ void DJIMotorOuterLoop(DJIMotorInstance *motor, Closeloop_Type_e outer_loop)
 void DJIMotorSetRef(DJIMotorInstance *motor, float ref)
 {
     motor->motor_controller.pid_ref = ref;
+    
 }
 
 void DJIMotorSetValue(DJIMotorInstance *motor, float ref)

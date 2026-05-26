@@ -1,4 +1,4 @@
-// app
+
 #include "robot_def.h"
 #include "robot_cmd.h"
 // module
@@ -9,6 +9,8 @@
 #include "general_def.h"
 #include "dji_motor.h"
 #include "buffer.h"
+#include "referee_task.h"
+
 // bsp
 #include "bsp_dwt.h"
 #include "bsp_log.h"
@@ -26,8 +28,10 @@ static CANCommInstance *cmd_can_comm; // 双板通信
 #ifdef ONE_BOARD
 static Publisher_t *chassis_cmd_pub;   // 底盘控制消息发布者
 static Subscriber_t *chassis_feed_sub; // 底盘反馈信息订阅者
-#endif                                 // ONE_BOARD
+static Subscriber_t *Referee_data_sub; // 底盘反馈信息订阅者
 
+#endif // ONE_BOARD
+static float WrapAngle(float target, float current);
 static Chassis_Ctrl_Cmd_s chassis_cmd_send;      // 发送给底盘应用的信息,包括控制信息和UI绘制相关
 static Chassis_Upload_Data_s chassis_fetch_data; // 从底盘应用接收的反馈信息信息,底盘功率枪口热量与底盘运动状态等
 
@@ -40,72 +44,38 @@ static Publisher_t *gimbal_cmd_pub;            // 云台控制消息发布者
 static Subscriber_t *gimbal_feed_sub;          // 云台反馈信息订阅者
 static Gimbal_Ctrl_Cmd_s gimbal_cmd_send;      // 传递给云台的控制信息
 static Gimbal_Upload_Data_s gimbal_fetch_data; // 从云台获取的反馈信息
+static Referee_Upload_Data_s Referee_ToVision_data;
 
 static Publisher_t *shoot_cmd_pub;           // 发射控制消息发布者
 static Subscriber_t *shoot_feed_sub;         // 发射反馈信息订阅者
 static Shoot_Ctrl_Cmd_s shoot_cmd_send;      // 传递给发射的控制信息
 static Shoot_Upload_Data_s shoot_fetch_data; // 从发射获取的反馈信息
-static buf_t *buffer_yaw, *buffer_pitch, *buffer_delay_yaw; 
+static buf_t *buffer_yaw, *buffer_pitch, *buffer_delay_yaw;
 static Robot_Status_e robot_state; // 机器人整体工作状态
-static uint8_t flag=1;
-static float aligned_total_yaw, aligned_total_pitch, delayed_total_yaw,fitter_vision_recv_data_yaw;
-static float vision_last_yaw;
-//shiyan
 
-// 新增：物理约束参数（根据实际设备调试）
-#define MAX_OMEGA_YAW 100.0f    // 云台YAW轴最大角速度（°/s），需实测
-#define MAX_ALPHA_YAW 200.0f   // 云台YAW轴最大角加速度（°/s²），需实测
-#define SAMPLE_DT 0.005f       // 采样周期（s），200Hz对应0.005s
-// 新增参数
-#define YAW_PULSE_THRESHOLD 5.0f    // 脉冲幅度阈值（超过则视为可疑）
-#define PULSE_DURATION_THRESHOLD 3  // 脉冲持续帧数（超过则视为真实变化）
-static uint8_t pulse_counter = 0;  // 脉冲持续计数器
-// 历史数据缓冲区
-static float yaw_history[3] = {0.0f, 0.0f, 0.0f};  // 存储最近3个有效值（t-2, t-1, t）
-static float smoothed_yaw = 0.0f;         
-/**
- * 优化版YAW数据处理：动态阈值+自适应平滑
- * 区分毛刺和真实快速变化，兼顾滤波和响应速度
- */float processYawData(float new_yaw) {
-    // 1. 脉冲式毛刺检测：幅度+持续时间
-    float delta = fabs(new_yaw - smoothed_yaw);  // 与上一帧平滑后的值比较
-    if (delta > YAW_PULSE_THRESHOLD) {
-        pulse_counter++;
-        if (pulse_counter < PULSE_DURATION_THRESHOLD) {
-            // 短时脉冲毛刺 → 用历史趋势值替换
-            float trend = yaw_history[2] - yaw_history[1];
-            new_yaw = yaw_history[2] + trend;
-        } else {
-            // 持续超过阈值 → 视为真实变化，重置计数器
-            pulse_counter = 0;
-        }
-    } else {
-        pulse_counter = 0;  // 无脉冲，重置计数器
-    }
+static INS_t INS_CMD;
 
-    // 2. 滑动平均平滑（针对高频脉冲，比指数平滑更彻底）
-    static float yaw_buffer[5] = {0};  // 5帧滑动窗口
-    static uint8_t buf_idx = 0;
-    yaw_buffer[buf_idx] = new_yaw;
-    buf_idx = (buf_idx + 1) % 5;
+static uint8_t flag = 1;
+static float aligned_total_yaw, aligned_total_pitch, delayed_total_yaw, fitter_vision_recv_data_yaw;
+static float send_first, send_first_pitch, send_second;
 
-    float sum = 0;
-    for (uint8_t i = 0; i < 5; i++) {
-        sum += yaw_buffer[i];
-    }
-    smoothed_yaw = sum / 5.0f;
+// ====================== 新增：热量管控参数 ======================
+#define HEAT_PER_BULLET 10.0f    // 每发子弹增加热量
+#define HEAT_COOL_RATE 30.0f     // 每秒冷却热量
+#define HEAT_MAX_LIMIT 250.0f    // 热量上限
+#define HEAT_STOP_THRESH 210.0f  // 禁止发射阈值
+#define HEAT_RESUME_THRESH 50.0f // 恢复发射阈值
 
-    // 更新历史趋势数据
-    yaw_history[0] = yaw_history[1];
-    yaw_history[1] = yaw_history[2];
-    yaw_history[2] = smoothed_yaw;
-
-    return smoothed_yaw;
-}
-//shiyan
+static uint16_t last_allowance_17mm = 0;  // 上一帧的17mm发弹余量
+static float current_shooter_heat = 0.0f; // 当前实时枪口热量
+static float last_heat_cool_time = 0.0f;  // 上次冷却时间戳
+static uint8_t game_start_flag = 0;       // 游戏开始标志
 
 void syncWithVisionSystem()
 {
+    static uint8_t flag___ = 0;
+    flag___++;
+    flag___ %= 2;
     // aligned_total_yaw = BUFUpdata(buffer_yaw, gimbal_fetch_data.gimbal_imu_data.YawTotalAngle, 1);
     // aligned_total_pitch = BUFUpdata(buffer_pitch, gimbal_fetch_data.gimbal_imu_data.Roll, 1);
 }
@@ -115,7 +85,7 @@ void RobotCMDInit()
     rc_data = RemoteControlInit(&huart5); // 修改为对应串口,注意如果是自研板dbus协议串口需选用添加了反相器的那个
     // nav_recv_data = NavInit(&huart9);
     vision_recv_data = VisionInit(&huart10, syncWithVisionSystem); // 视觉通信串口
-    vision_last_yaw = 0;
+    // Referee_ToVision_data=RefereeInit(&huart1);  不需要在chassic的UI初始化中嵌套的有
     buffer_yaw = BUFRegister();
     buffer_pitch = BUFRegister();
     buffer_delay_yaw = BUFRegister();
@@ -124,9 +94,12 @@ void RobotCMDInit()
     shoot_cmd_pub = PubRegister("shoot_cmd", sizeof(Shoot_Ctrl_Cmd_s));
     shoot_feed_sub = SubRegister("shoot_feed", sizeof(Shoot_Upload_Data_s));
 
+    Referee_data_sub = SubRegister("UI_feed", sizeof(Referee_Upload_Data_s));
+
 #ifdef ONE_BOARD // 双板兼容
     chassis_cmd_pub = PubRegister("chassis_cmd", sizeof(Chassis_Ctrl_Cmd_s));
     chassis_feed_sub = SubRegister("chassis_feed", sizeof(Chassis_Upload_Data_s));
+
 #endif // ONE_BOARD
 #ifdef GIMBAL_BOARD
     CANComm_Init_Config_s comm_conf = {
@@ -143,7 +116,20 @@ void RobotCMDInit()
     gimbal_cmd_send.pitch = 0;
 
     robot_state = ROBOT_READY; // 启动时机器人进入工作模式,后续加入所有应用初始化完成之后再进入
-    shoot_cmd_send.shoot_rate = 8;
+    shoot_cmd_send.shoot_rate = 1.0;
+
+    // 修复后（加了static）
+
+    last_heat_cool_time = DWT_GetTimeline_s();
+}
+static float WrapAngle(float target, float current)
+{
+    float error = target - current;
+    while (error > 180.0f)
+        error -= 360.0f;
+    while (error < -180.0f)
+        error += 360.0f;
+    return current + error;
 }
 
 /**
@@ -182,39 +168,19 @@ static void CalcOffsetAngle()
  */
 static void RemoteControlSet()
 {
+
     // 控制底盘和云台运行模式,云台待添加,云台是否始终使用IMU数据?
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+    // rc_data[TEMP].rc.switch_left = 3;
     if (switch_is_down(rc_data[TEMP].rc.switch_left)) // 左侧开关状态[下],底盘和云台分离,底盘保持不转动
     {
-        nav_recv_data->vx = 0;
-        nav_recv_data->vy = 0;
-        nav_recv_data->wz = 0;
+        // nav_recv_data->vx = 0;
+        // nav_recv_data->vy = 0;
+        // nav_recv_data->wz = 0;
         gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
-    }else
-    if (switch_is_mid(rc_data[TEMP].rc.switch_left)  && (vision_recv_data->yaw || vision_recv_data->pitch)) // 左侧开关状态[中],导航模式 && (vision_recv_data->yaw || vision_recv_data->pitch)
-    {
-        //  待添加,视觉会发来和目标的误差,同样将其转化为total angle的增量进行控制
-        // ...
-        if(vision_recv_data->yaw < 40 &&
-           vision_recv_data->pitch < 40 && 
-           vision_recv_data->yaw > -40 && 
-           vision_recv_data->pitch > -40 && abs(vision_recv_data->yaw-vision_last_yaw) < 10) // 异常数据判断
-        {
-            // processYawData(vision_recv_data->yaw);
-            // fitter_vision_recv_data_yaw=vision_recv_data->yaw*0.2+fitter_vision_recv_data_yaw*0.8;
-
-            gimbal_cmd_send.yaw = aligned_total_yaw + vision_recv_data->yaw;
-
-
-            // gimbal_cmd_send.pitch = aligned_total_pitch + vision_recv_data->pitch;
-        }
-        vision_last_yaw = vision_recv_data->yaw;
-        // chassis_cmd_send.vy = nav_recv_data->vx * 19500; // _水平方向
-        // chassis_cmd_send.vx = nav_recv_data->vy * 19500; // 1数值方向
-        // chassis_cmd_send.wz = nav_recv_data->wz;
-        // gimbal_cmd_send.pitch = 0;
     }
-    // else
+
+    // if (chassis_cmd_send.vx == 0 || chassis_cmd_send.vy == 0)
     // {
     //     chassis_cmd_send.vx = +26.0f * (float)rc_data[TEMP].rc.rocker_l_; // _水平方向
     //     chassis_cmd_send.vy = +26.0f * (float)rc_data[TEMP].rc.rocker_l1; // 1数值方向
@@ -223,62 +189,148 @@ static void RemoteControlSet()
     // 云台参数,确定云台控制数据
 
     // 左侧开关状态为[下],或视觉未识别到目标,纯遥控器拨杆控制
+    //
     if (switch_is_down(rc_data[TEMP].rc.switch_left) || !vision_recv_data->yaw || !vision_recv_data->pitch)
     { // 按照摇杆的输出大小进行角度增量,增益系数需调整
-        if(gimbal_cmd_send.yaw - delayed_total_yaw < 60 && gimbal_cmd_send.yaw - delayed_total_yaw > -60)
+        if (gimbal_cmd_send.yaw - delayed_total_yaw < 60 && gimbal_cmd_send.yaw - delayed_total_yaw > -60)
         {
             gimbal_cmd_send.yaw -= 0.005f * (float)rc_data[TEMP].rc.rocker_r_;
-        }else
-        if(gimbal_cmd_send.yaw - delayed_total_yaw > 60){
+        }
+        else if (gimbal_cmd_send.yaw - delayed_total_yaw > 60)
+        {
             gimbal_cmd_send.yaw = delayed_total_yaw + 60;
-        }else{
+        }
+        else
+        {
             gimbal_cmd_send.yaw = delayed_total_yaw - 60;
         }
         gimbal_cmd_send.pitch += 0.001f * (float)rc_data[TEMP].rc.rocker_r1;
+        // shoot_cmd_send.friction_mode = FRICTION_OFF;
+        // shoot_cmd_send.load_mode=LOAD_STOP;
     }
+
     // 云台软件限位
     gimbal_cmd_send.pitch = gimbal_cmd_send.pitch > PITCH_MIN_ANGLE ? gimbal_cmd_send.pitch : PITCH_MIN_ANGLE;
     gimbal_cmd_send.pitch = gimbal_cmd_send.pitch < PITCH_MAX_ANGLE ? gimbal_cmd_send.pitch : PITCH_MAX_ANGLE;
     // 底盘参数,目前没有加入小陀螺(调试似乎暂时没有必要),系数需要调整
-    if(rc_data[TEMP].rc.rocker_l1 || rc_data[TEMP].rc.rocker_l_ || switch_is_down(rc_data[TEMP].rc.switch_left)){
-        chassis_cmd_send.vx = + 26 * (float)rc_data[TEMP].rc.rocker_l_; // _水平方向
-        chassis_cmd_send.vy = + 26 * (float)rc_data[TEMP].rc.rocker_l1; // 1数值方向
-    }
-    if (switch_is_up(rc_data[TEMP].rc.switch_right)) 
+    // if (rc_data[TEMP].rc.rocker_l1 || rc_data[TEMP].rc.rocker_l_ || switch_is_down(rc_data[TEMP].rc.switch_left))
+
+    if (switch_is_down(rc_data[TEMP].rc.switch_left))
     {
-        chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;   
-    }
-    else if (switch_is_mid(rc_data[TEMP].rc.switch_right))
-    {
-        chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
-    }
-    else if (switch_is_down(rc_data[TEMP].rc.switch_right))
-    {
-        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW; 
-        // gimbal_cmd_send.gimbal_mode = GIMBAL_DEBUG_MODE;
-        // gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
-        // gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
-        // gimbal_cmd_send.gimbal_mode =  GIMBAL_DEBUG_MODE;
+
+        chassis_cmd_send.wz = 0;
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        chassis_cmd_send.vx = +26 * (float)rc_data[TEMP].rc.rocker_l_; // _水平方向
+        chassis_cmd_send.vy = +26 * (float)rc_data[TEMP].rc.rocker_l1; // 1数值方向
     }
 
-
-    // 发射参数
-    // 摩擦轮控制,拨轮向上打为负,向下为正
-    if(rc_data[TEMP].rc.dial < -100 && rc_data[TEMP].rc.dial > -175)
-    {
-        //gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
-    }
-    if (rc_data[TEMP].rc.dial < -200) // 向上超过100,打开摩擦轮
-        shoot_cmd_send.friction_mode = FRICTION_ON;
-    else
-        shoot_cmd_send.friction_mode = FRICTION_OFF;
-    // 拨弹控制,遥控器固定为一种拨弹模式,可自行选择
-    if (rc_data[TEMP].rc.dial < -500)
-        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-    else
-        shoot_cmd_send.load_mode = LOAD_STOP;
-    // 射频控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换射频,
+    //我说实话，自瞄和导航和电控关系不大，你们压力视觉就行，而且注意机械结构有问题直接压力机械组
     
+    if (switch_is_mid(rc_data[TEMP].rc.switch_left) || game_start_flag) // 左侧开关状态[中],自瞄模式 && (vision_recv_data->yaw || vision_recv_data->pitch)
+    {
+        if (vision_recv_data == NULL)
+        {
+            return;
+        }
+        //  视觉会发来目标的绝对位置
+        // ...
+        shoot_cmd_send.friction_mode = FRICTION_ON; // 自瞄控制发弹
+
+        if (vision_recv_data->yaw < 190 &&
+            vision_recv_data->pitch < 40 &&
+            vision_recv_data->yaw > -190 &&
+            vision_recv_data->pitch > -40) // 异常数据判断
+        {
+            // 自瞄逻辑代码
+            // gimbal_cmd_send.yaw = vision_recv_data->yaw;
+            gimbal_cmd_send.yaw = WrapAngle(vision_recv_data->yaw, gimbal_fetch_data.gimbal_imu_data.YawTotalAngle);
+            gimbal_cmd_send.pitch = vision_recv_data->pitch;
+
+            gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
+
+            if (vision_recv_data->shoot == 1)
+            {
+                shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+            }
+            else if (vision_recv_data->shoot == 0)
+            {
+                shoot_cmd_send.load_mode = LOAD_STOP;
+            }
+        }
+
+        // 导航逻辑代码
+
+        chassis_cmd_send.vy = vision_recv_data->vy * 19500; // 水平方向
+        chassis_cmd_send.vx = vision_recv_data->vx * 19500; // 竖直方向
+        chassis_cmd_send.wz = vision_recv_data->wz;
+
+        chassis_cmd_send.wz = vision_recv_data->spin * 10.0f; // 和视觉一致他们要发spin,10是历史残留具体值，具体视觉发多少看chassis.c
+
+        if (chassis_cmd_send.wz != 0)
+        {
+            chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
+        }
+    }
+
+    // if (vision_recv_data->spin == 0&&(switch_is_down(rc_data[TEMP].rc.switch_left)))
+    if (vision_recv_data->spin == 0)
+    {
+
+        if (switch_is_up(rc_data[TEMP].rc.switch_right))
+        {
+            chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
+        }
+        else if (switch_is_mid(rc_data[TEMP].rc.switch_right))
+        {
+            chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
+        }
+        else if (switch_is_down(rc_data[TEMP].rc.switch_right))
+        {
+            chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+            // gimbal_cmd_send.gimbal_mode = GIMBAL_DEBUG_MODE;
+            // gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
+            // gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
+            // gimbal_cmd_send.gimbal_mode =  GIMBAL_DEBUG_MODE;
+        }
+    }
+
+    if (!switch_is_mid(rc_data[TEMP].rc.switch_left))
+    {
+        if (rc_data[TEMP].rc.dial < -100 && rc_data[TEMP].rc.dial > -175)
+        {
+            // gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
+        }
+        if (rc_data[TEMP].rc.dial < -200) // 向上超过100,打开摩擦轮
+        {
+            shoot_cmd_send.friction_mode = FRICTION_ON;
+        }
+        else
+            shoot_cmd_send.friction_mode = FRICTION_OFF;
+        // 拨弹控制,遥控器固定为一种拨弹模式,可自行选择
+        if (rc_data[TEMP].rc.dial < -500)
+            shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+        else
+            shoot_cmd_send.load_mode = LOAD_STOP;
+    }
+
+    // // 发射参数
+    // //  摩擦轮控制,拨轮向上打为负,向下为正
+    // if(rc_data[TEMP].rc.dial < -100 && rc_data[TEMP].rc.dial > -175)
+    // {
+    //     //gimbal_cmd_send.pitch = gimbal_fetch_data.gimbal_imu_data.Pitch;
+    // }
+    // if (rc_data[TEMP].rc.dial < -200) // 向上超过100,打开摩擦轮
+    //     {
+    //         shoot_cmd_send.friction_mode = FRICTION_ON;
+    //     }
+    // else
+    //     shoot_cmd_send.friction_mode = FRICTION_OFF;
+    // // 拨弹控制,遥控器固定为一种拨弹模式,可自行选择
+    // if (rc_data[TEMP].rc.dial < -500)
+    //     shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+    // else
+    //     shoot_cmd_send.load_mode = LOAD_STOP;
+    // // 射频控制,固定每秒1发,后续可以根据左侧拨轮的值大小切换射频,
 }
 
 /**
@@ -290,13 +342,16 @@ static void MouseKeySet()
     gimbal_cmd_send.gimbal_mode = GIMBAL_GYRO_MODE;
     chassis_cmd_send.vy = -rc_data[TEMP].key[KEY_PRESS].s * 12000 + rc_data[TEMP].key[KEY_PRESS].w * 12000; // 系数待测
     chassis_cmd_send.vx = -rc_data[TEMP].key[KEY_PRESS].d * 12000 + rc_data[TEMP].key[KEY_PRESS].a * 12000;
-    if(gimbal_cmd_send.yaw - delayed_total_yaw < 60 && gimbal_cmd_send.yaw - delayed_total_yaw > -60)
+    if (gimbal_cmd_send.yaw - delayed_total_yaw < 60 && gimbal_cmd_send.yaw - delayed_total_yaw > -60)
     {
         gimbal_cmd_send.yaw -= (float)rc_data[TEMP].mouse.x / 660 * 10; // 系数待测
-    }else
-    if(gimbal_cmd_send.yaw - delayed_total_yaw > 60){
+    }
+    else if (gimbal_cmd_send.yaw - delayed_total_yaw > 60)
+    {
         gimbal_cmd_send.yaw = delayed_total_yaw + 60;
-    }else{
+    }
+    else
+    {
         gimbal_cmd_send.yaw = delayed_total_yaw - 60;
     }
     gimbal_cmd_send.pitch -= (float)rc_data[TEMP].mouse.y / 660 * 5;
@@ -316,14 +371,14 @@ static void MouseKeySet()
         chassis_cmd_send.bullet_speed = 30;
         break;
     }
-    switch (rc_data [TEMP].mouse.press_l) // 左键设置发射模式
+    switch (rc_data[TEMP].mouse.press_l) // 左键设置发射模式
     {
-        case 0:
-            shoot_cmd_send.load_mode = LOAD_STOP;
-            break;
-        case 1:
-            shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
-            break;
+    case 0:
+        shoot_cmd_send.load_mode = LOAD_STOP;
+        break;
+    case 1:
+        shoot_cmd_send.load_mode = LOAD_BURSTFIRE;
+        break;
     }
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_R] % 2) // R键开关弹舱
     {
@@ -332,8 +387,8 @@ static void MouseKeySet()
         break;
     default:
         shoot_cmd_send.lid_mode = LID_CLOSE;
-        break; 
-    }   
+        break;
+    }
     switch (rc_data[TEMP].key_count[KEY_PRESS][Key_F] % 2) // F键开关摩擦轮
     {
     case 0:
@@ -345,38 +400,38 @@ static void MouseKeySet()
         chassis_cmd_send.friction_mode = 1;
         break;
     }
-    
-    switch(rc_data[TEMP].key_count[KEY_PRESS][Key_X] % 3)
+
+    switch (rc_data[TEMP].key_count[KEY_PRESS][Key_X] % 3)
     {
-        case 0:
-            chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
-            break;
-        case 1:
-            chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
-            break;
-        case 2:
-            chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
-            break;
-        default:
-            break;
+    case 0:
+        chassis_cmd_send.chassis_mode = CHASSIS_NO_FOLLOW;
+        break;
+    case 1:
+        chassis_cmd_send.chassis_mode = CHASSIS_FOLLOW_GIMBAL_YAW;
+        break;
+    case 2:
+        chassis_cmd_send.chassis_mode = CHASSIS_ROTATE;
+        break;
+    default:
+        break;
     }
     switch (rc_data[TEMP].mouse.press_r) // 右键设置自瞄
     {
-        case 1:
-            if(vision_recv_data->yaw < 50 &&
-                vision_recv_data->pitch < 50 && 
-                vision_recv_data->yaw > -50 && 
-                vision_recv_data->pitch > -50 && (vision_recv_data->pitch || vision_recv_data->yaw)) // 异常数据判断
-            {
-                gimbal_cmd_send.yaw = aligned_total_yaw - vision_recv_data->yaw;
-                gimbal_cmd_send.pitch = -aligned_total_pitch + vision_recv_data->pitch;
-            }
-            break;
-        default:
+    case 1:
+        if (vision_recv_data->yaw < 50 &&
+            vision_recv_data->pitch < 50 &&
+            vision_recv_data->yaw > -50 &&
+            vision_recv_data->pitch > -50 && (vision_recv_data->pitch || vision_recv_data->yaw)) // 异常数据判断
+        {
+            gimbal_cmd_send.yaw = aligned_total_yaw - vision_recv_data->yaw;
+            gimbal_cmd_send.pitch = -aligned_total_pitch + vision_recv_data->pitch;
+        }
+        break;
+    default:
 
-            break;
+        break;
     }
-    if (rc_data[TEMP].key->q/* condition */)
+    if (rc_data[TEMP].key->q /* condition */)
     {
         gimbal_cmd_send.pitch = -gimbal_fetch_data.gimbal_imu_data.Roll;
         gimbal_cmd_send.yaw = gimbal_fetch_data.gimbal_imu_data.YawTotalAngle;
@@ -393,11 +448,35 @@ static void MouseKeySet()
  * @todo   后续修改为遥控器离线则电机停止(关闭遥控器急停),通过给遥控器模块添加daemon实现
  *
  */
+// static void EmergencyHandler()
+// {
+//     // 拨轮的向下拨超过一半进入急停模式.注意向打时下拨轮是正
+//     if (rc_data[TEMP].rc.dial > 300 || robot_state == ROBOT_STOP) // 还需添加重要应用和模块离线的判断
+//     {
+//         robot_state = ROBOT_STOP;
+//         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
+//         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
+//         shoot_cmd_send.shoot_mode = SHOOT_OFF;
+//         shoot_cmd_send.friction_mode = FRICTION_OFF;
+//         shoot_cmd_send.load_mode = LOAD_STOP;
+//         shoot_cmd_send.lid_mode = LID_OPEN;
+//         // LOGERROR("[CMD] emergency stop!");
+//     }
+//     if (rc_data[TEMP].rc.dial < -300 || robot_state == ROBOT_READY)
+//     {
+//         robot_state = ROBOT_READY;
+//         shoot_cmd_send.shoot_mode = SHOOT_ON;
+//         shoot_cmd_send.lid_mode = LID_CLOSE;
+//         // LOGINFO("[CMD] reinstate, robot ready");
+//     }
+// }
+
 static void EmergencyHandler()
 {
     // 拨轮的向下拨超过一半进入急停模式.注意向打时下拨轮是正
-    if (rc_data[TEMP].rc.dial > 300 || robot_state == ROBOT_STOP) // 还需添加重要应用和模块离线的判断
+    if (switch_is_up(rc_data[TEMP].rc.switch_left)) // 还需添加重要应用和模块离线的判断
     {
+        chassis_cmd_send.wz = 0;
         robot_state = ROBOT_STOP;
         gimbal_cmd_send.gimbal_mode = GIMBAL_ZERO_FORCE;
         chassis_cmd_send.chassis_mode = CHASSIS_ZERO_FORCE;
@@ -407,7 +486,7 @@ static void EmergencyHandler()
         shoot_cmd_send.lid_mode = LID_OPEN;
         // LOGERROR("[CMD] emergency stop!");
     }
-    if (rc_data[TEMP].rc.dial < -300 || robot_state == ROBOT_READY)
+    else
     {
         robot_state = ROBOT_READY;
         shoot_cmd_send.shoot_mode = SHOOT_ON;
@@ -422,28 +501,105 @@ void RobotCMDTask()
     // 从其他应用获取回传数据
 #ifdef ONE_BOARD
     SubGetMessage(chassis_feed_sub, (void *)&chassis_fetch_data);
+
 #endif // ONE_BOARD
 #ifdef GIMBAL_BOARD
     chassis_fetch_data = *(Chassis_Upload_Data_s *)CANCommGet(cmd_can_comm);
 #endif // GIMBAL_BOARD
     SubGetMessage(shoot_feed_sub, &shoot_fetch_data);
     SubGetMessage(gimbal_feed_sub, &gimbal_fetch_data);
-    //flag = ~flag;
+    SubGetMessage(Referee_data_sub, &Referee_ToVision_data);
+    // flag = ~flag;
     delayed_total_yaw = BUFUpdata(buffer_delay_yaw, gimbal_fetch_data.gimbal_imu_data.YawTotalAngle, 10);
     aligned_total_yaw = BUFUpdata(buffer_yaw, gimbal_fetch_data.gimbal_imu_data.YawTotalAngle, 20);
-    aligned_total_pitch = BUFUpdata(buffer_pitch, gimbal_fetch_data.gimbal_imu_data.Roll, 10);
+    aligned_total_pitch = BUFUpdata(buffer_pitch, gimbal_fetch_data.gimbal_imu_data.Roll, 20);
+
+    // ====================== 新增：游戏开始判断逻辑 ======================
+    // 直接使用消息中心订阅的裁判数据，无需访问底盘私有变量！
+
+    if (Referee_ToVision_data.game_progress == 4)
+    {
+        game_start_flag = 1;
+    }
+    else
+    {
+        game_start_flag = 0;
+    }
+
+    if (Referee_ToVision_data.life < 390 && Referee_ToVision_data.life > 100)
+    {
+        game_start_flag = 1;
+    }
+
+    INS_GetAttitude(&INS_CMD.Yaw, &INS_CMD.Pitch, &INS_CMD.Roll); // 原本这个函数获取在INS.C中的INS值，
+
+    VisionSetAltitude(INS_CMD.Yaw,
+                      INS_CMD.Pitch,
+                      INS_CMD.Roll); //
+
+    VisionRefree_SetAltitude((float)24.0f,
+                             (float)Referee_ToVision_data.life,
+                             (float)Referee_ToVision_data.color,
+                             (float)Referee_ToVision_data.allowance_17mm,
+                             (float)game_start_flag);
+
+    Vision_Send_All(); // DMA连续发会堵塞，写了一个状态机来在两个周期分别发
+
+    if (game_start_flag) // 仅比赛中计算热量
+    {
+        // 计算本次发射的子弹数（allowance减少量 = 实际发弹数）
+        int16_t bullet_delta = last_allowance_17mm - Referee_ToVision_data.allowance_17mm;
+        if (bullet_delta > 0) // 只处理正差值，防止复活重置导致负数
+        {
+            current_shooter_heat += bullet_delta * HEAT_PER_BULLET;
+        }
+
+        //  热量上限限制（不超过250）
+        if (current_shooter_heat > HEAT_MAX_LIMIT)
+        {
+            current_shooter_heat = HEAT_MAX_LIMIT;
+        }
+
+        //  每秒自然冷却热量
+        float now_time = DWT_GetTimeline_s();
+        if (now_time - last_heat_cool_time >= 1.0f)
+        {
+            current_shooter_heat -= HEAT_COOL_RATE;
+            if (current_shooter_heat < 0)
+                current_shooter_heat = 0; // 热量不低于0
+            last_heat_cool_time = now_time;
+        }
+
+        //  热量超限 → 强制禁止发射
+        if (current_shooter_heat >= HEAT_STOP_THRESH)
+        {
+            shoot_cmd_send.load_mode = LOAD_STOP; // 禁止拨弹
+        }
+    }
+    else
+    {
+        // 非比赛状态，禁止发射+重置热量
+        // shoot_cmd_send.load_mode = LOAD_STOP;
+        current_shooter_heat = 0;
+    }
+
+    //  更新上一帧的allowance，用于下一次计算
+    last_allowance_17mm = Referee_ToVision_data.allowance_17mm;
+
+    // // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
+    // if (switch_is_down(rc_data[TEMP].rc.switch_left) || switch_is_mid(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[下],遥控器控制
+    //     RemoteControlSet();
+    // else if (switch_is_up(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[上],键盘控制
+    //     MouseKeySet();
+
+    RemoteControlSet(); // 遥控器控制，哨兵不需要键鼠，但是为了方便移植保留
+
     // 根据gimbal的反馈值计算云台和底盘正方向的夹角,不需要传参,通过static私有变量完成
     CalcOffsetAngle();
-    
-    // 根据遥控器左侧开关,确定当前使用的控制模式为遥控器调试还是键鼠
-    if (switch_is_down(rc_data[TEMP].rc.switch_left) || switch_is_mid(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[下],遥控器控制
-        RemoteControlSet();
-    else if (switch_is_up(rc_data[TEMP].rc.switch_left)) // 遥控器左侧开关状态为[上],键盘控制
-        MouseKeySet();
 
     EmergencyHandler(); // 处理模块离线和遥控器急停等紧急情况
 
-    // 设置视觉发送数据,还需增加加速度和角速度数据
+    // 设置视觉发送数据,还需增加加速度和角速度数据|2026我不知道为什么没有这个数据还能正常发送,but it just works,先放在后续完善吧
     // VisionSetFlag(chassis_fetch_data.enemy_color,,chassis_fetch_data.bullet_speed)
 
     // 推送消息,双板通信,视觉通信等
@@ -457,5 +613,5 @@ void RobotCMDTask()
 #endif // GIMBAL_BOARD
     PubPushMessage(shoot_cmd_pub, (void *)&shoot_cmd_send);
     PubPushMessage(gimbal_cmd_pub, (void *)&gimbal_cmd_send);
-    VisionSend();
+    // Vision_Refree_Send();
 }

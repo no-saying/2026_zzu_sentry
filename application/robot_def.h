@@ -209,6 +209,15 @@ typedef struct
 
 typedef struct
 {
+   uint16_t life;
+   uint8_t color;
+   uint16_t allowance_17mm;
+   uint8_t game_progress;
+
+} Referee_Upload_Data_s;
+
+typedef struct
+{
     attitude_t gimbal_imu_data;
     float yaw_motor_single_round_angle;
 } Gimbal_Upload_Data_s;

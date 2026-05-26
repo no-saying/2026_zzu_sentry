@@ -21,6 +21,10 @@
 #define LAST 1
 #define TEMP 0
 
+//需要哪个解开注释即可
+ #define DBUS // DBUS
+//#define SBUS // SBUS
+
 // 获取按键操作
 #define KEY_PRESS 0
 #define KEY_STATE 1
@@ -96,7 +100,7 @@ typedef struct
         int16_t rocker_r_; // 右水平
         int16_t rocker_r1; // 右竖直
         int16_t dial;      // 侧边拨轮
-
+        int16_t a[20];     //用于存放SBUS接收到的数据
         uint8_t switch_left;  // 左侧开关
         uint8_t switch_right; // 右侧开关
     } rc;
